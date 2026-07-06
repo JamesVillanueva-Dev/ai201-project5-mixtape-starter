@@ -1,6 +1,10 @@
 # AI Usage
 
-I used AI assistance while navigating the codebase and debugging. The AI helped summarize the roles of the main files, trace route-to-service data flow, and explain suspicious logic such as Python list slicing, `datetime.weekday()`, and the feed recency threshold. I verified the suggestions by reading the actual source files, checking the seed data comments, and running the relevant tests. The final fixes were based on the code behavior in this repo, not only on AI guesses.
+I used AI assistance while navigating the codebase and debugging. First, I asked AI to help summarize the main Flask structure so I could separate route responsibilities from service responsibilities before changing code. That helped me understand that endpoints in `routes/` mostly parse requests and delegate business logic to functions in `services/`.
+
+Second, I used AI to trace specific flows after I had already found the relevant files. For example, I asked it to walk through how `POST /songs/<song_id>/listen` reaches `record_listening_event()` and then `update_listening_streak()`, and how `GET /feed/<user_id>/listening-now` reaches `get_friends_listening_now()`.
+
+Third, I used AI to explain small pieces of Python behavior that were relevant to the bugs, including what `songs[:-1]` does to a list and what value `datetime.weekday()` returns for Sunday. I verified those explanations by reading the actual source code, checking the seed data comments that documented the 30-minute listening window, and running the project tests. The AI explanations helped me understand the code faster, but I only treated a diagnosis as correct after confirming it against the repo behavior.
 
 # Mixtape Codebase Map
 
@@ -201,7 +205,6 @@ Patterns I noticed:
 - The services use `db.session.get()` for primary-key lookups.
 - Most write operations commit directly inside the service function.
 - Many features start at a route, call one service function, and then rely on SQLAlchemy relationships to connect related records.
-- The known bugs in the project are concentrated in the service layer, which matches the README's guidance.
 
 # Root Cause Analysis
 
@@ -219,7 +222,7 @@ The expected behavior is that listening on Saturday and then again on Sunday sho
 
 ### How I found the root cause
 
-I traced the listening flow from `routes/songs.py` to `services/streak_service.py`. `POST /songs/<song_id>/listen` calls `record_listening_event()`, which creates a `ListeningEvent` and then calls `update_listening_streak()`. The suspicious logic was in `update_listening_streak()`, where it calculates `days_since_last` and decides whether to increment or reset the streak.
+I traced the listening flow from `routes/songs.py` to `services/streak_service.py`. `POST /songs/<song_id>/listen` calls `record_listening_event()`, which creates a `ListeningEvent` and then calls `update_listening_streak()`. The suspicious logic was in `update_listening_streak()`, where it calculates `days_since_last` and decides whether to increment or reset the streak. I was confident this was the root cause when I saw that the failing test used a Sunday date and the code had a condition that treated Sunday differently from every other consecutive day.
 
 ### The root cause
 
@@ -239,7 +242,7 @@ I changed the condition to only check whether the user listened exactly one day 
 elif days_since_last == 1:
 ```
 
-This matches the documented streak rule: consecutive calendar days increment the streak, regardless of which weekday today is. I checked the streak tests to make sure same-day listens still do not double count, skipped days still reset, and normal consecutive days still increment.
+This matches the documented streak rule: consecutive calendar days increment the streak, regardless of which weekday today is. I checked the streak tests to make sure same-day listens still do not double count, skipped days still reset, normal consecutive days still increment, and the Saturday-to-Sunday case now increments instead of resetting.
 
 ## Issue #2: Friends Listening Now shows people from yesterday
 
@@ -262,7 +265,7 @@ The response could include friends whose `listened_at` timestamp was many hours 
 
 ### How I found the root cause
 
-I traced the endpoint from `routes/feed.py` to `services/feed_service.py`. The route `GET /feed/<user_id>/listening-now` calls `get_friends_listening_now()`. That function filters `ListeningEvent` rows using the module-level `RECENT_THRESHOLD`. I also checked `seed_data.py`, which says recent events within the past 30 minutes should appear in "listening now" and older events should not.
+I traced the endpoint from `routes/feed.py` to `services/feed_service.py`. The route `GET /feed/<user_id>/listening-now` calls `get_friends_listening_now()`. That function filters `ListeningEvent` rows using the module-level `RECENT_THRESHOLD`. I also checked `seed_data.py`, which says recent events within the past 30 minutes should appear in "listening now" and older events should not. I was confident this was the root cause because the database query used `RECENT_THRESHOLD` directly as its cutoff, so changing that one value controls exactly which listening events are included.
 
 ### The root cause
 
@@ -282,7 +285,7 @@ I changed the threshold to 30 minutes:
 RECENT_THRESHOLD = timedelta(minutes=30)
 ```
 
-This matches the seed data comments and keeps "Listening Now" focused on recent listening events. I added `tests/test_feed.py::test_listening_now_excludes_events_older_than_30_minutes` as a regression test, and I checked that this change only affects `get_friends_listening_now()` and does not change `get_activity_feed()`, which is intentionally allowed to show older friend activity.
+This matches the seed data comments and keeps "Listening Now" focused on recent listening events. I added `tests/test_feed.py::test_listening_now_excludes_events_older_than_30_minutes` as a regression test. That test creates one friend event from 10 minutes ago and one from 31 minutes ago, then confirms only the 10-minute event appears. I also checked that this change only affects `get_friends_listening_now()` and does not change `get_activity_feed()`, which is intentionally allowed to show older friend activity.
 
 ## Issue #5: The last song in a playlist never shows up
 
@@ -298,7 +301,7 @@ The failing tests showed that a playlist created with 5 tracks only returned 4 t
 
 ### How I found the root cause
 
-I traced the playlist endpoint from `routes/playlists.py` to `services/playlist_service.py`. `GET /playlists/<playlist_id>/songs` calls `get_playlist_songs()`. The database query returned songs ordered by playlist position, so the query itself looked correct. The problem was in the return statement after the query.
+I traced the playlist endpoint from `routes/playlists.py` to `services/playlist_service.py`. `GET /playlists/<playlist_id>/songs` calls `get_playlist_songs()`. The database query returned songs ordered by playlist position, so the query itself looked correct. The problem was in the return statement after the query. I was confident this was the root cause because the failing test showed the final track was missing, and the code used the slice `songs[:-1]`, which removes exactly the final item from the query result.
 
 ### The root cause
 
@@ -318,4 +321,16 @@ I changed the return statement to include the full list:
 return [song.to_dict() for song in songs]
 ```
 
-This preserves the query order while no longer removing the final song. I checked the playlist tests to confirm the full count is returned, the songs remain in position order, and an empty playlist still returns an empty list.
+This preserves the query order while no longer removing the final song. I checked the playlist tests to confirm the full count is returned, the songs remain in position order, and an empty playlist still returns an empty list. The empty-playlist check matters because removing the slice should not introduce errors when there are no songs to serialize.
+
+# Commit History
+
+These commits are on the `bugfix/mixtape` branch:
+
+```text
+5e7fdf9 fix: return final song in playlist results
+36d40b8 fix: limit listening now to recent activity
+0beed37 fix: allow Sunday listening streak increments
+```
+
+Each fixed bug has its own separate `fix:` commit with a message identifying the behavior that changed.
