@@ -287,6 +287,81 @@ RECENT_THRESHOLD = timedelta(minutes=30)
 
 This matches the seed data comments and keeps "Listening Now" focused on recent listening events. I added `tests/test_feed.py::test_listening_now_excludes_events_older_than_30_minutes` as a regression test. That test creates one friend event from 10 minutes ago and one from 31 minutes ago, then confirms only the 10-minute event appears. I also checked that this change only affects `get_friends_listening_now()` and does not change `get_activity_feed()`, which is intentionally allowed to show older friend activity.
 
+## Issue #3: The same song keeps showing up twice in search
+
+### How I reproduced it
+
+I reproduced this with the search tests:
+
+```bash
+pytest tests/test_search.py
+```
+
+The tests create songs with zero, one, and multiple tags, then search by title or artist. A song with multiple joined tag rows should still appear once in the returned search results.
+
+### How I found the root cause
+
+I traced `GET /songs/search` from `routes/songs.py` into `services/search_service.py`. The search query joins the song table to the song tag association table. That join can create multiple database rows for the same song when a song has multiple tags. The returned API response should represent songs, not raw joined rows, so duplicate song rows need to be collapsed.
+
+### The root cause
+
+The query joined through `song_tags` but did not explicitly deduplicate the song records:
+
+```python
+db.session.query(Song).outerjoin(song_tags, Song.id == song_tags.c.song_id)
+```
+
+That made the search behavior depend too much on ORM identity handling instead of expressing the actual result shape the service needs.
+
+### My fix and side-effect check
+
+I added `.distinct()` before `.all()` in the search query:
+
+```python
+.distinct()
+.all()
+```
+
+This makes the duplicate prevention explicit while preserving the existing title and artist matching behavior. I checked the search tests to confirm songs with no tags, one tag, and multiple tags each appear exactly once, and unmatched queries still return an empty list.
+
+## Issue #4: I got notified when a friend added my song to a playlist but not when they rated it
+
+### How I reproduced it
+
+I added notification tests for rating behavior:
+
+```bash
+pytest tests/test_notifications.py
+```
+
+The main reproduction creates a song shared by one user, has a different user rate it, and then checks whether the original sharer receives a notification.
+
+### How I found the root cause
+
+I traced `POST /songs/<song_id>/rate` from `routes/songs.py` to `services/notification_service.py`. The route calls `rate_song()`, and that service already loads both the `Song` and the rating user. It saves the rating, but unlike `add_to_playlist()`, it did not call `create_notification()` afterward.
+
+### The root cause
+
+`rate_song()` committed the rating and returned it without notifying the song's original sharer:
+
+```python
+db.session.commit()
+return rating
+```
+
+That meant playlist additions generated notifications, but ratings on a shared song did not.
+
+### My fix and side-effect check
+
+I added notification creation for new ratings when the rater is not the original sharer:
+
+```python
+if is_new_rating and song.shared_by != user_id:
+    create_notification(...)
+```
+
+I also tracked whether the rating is new so editing an existing rating does not create repeated notifications. The tests cover friend ratings, self-ratings, and updates to existing ratings.
+
 ## Issue #5: The last song in a playlist never shows up
 
 ### How I reproduced it
@@ -328,6 +403,8 @@ This preserves the query order while no longer removing the final song. I checke
 These commits are on the `bugfix/mixtape` branch:
 
 ```text
+c2b8540 fix: notify sharers when songs are rated
+d3121d0 fix: deduplicate song search results
 5e7fdf9 fix: return final song in playlist results
 36d40b8 fix: limit listening now to recent activity
 0beed37 fix: allow Sunday listening streak increments
