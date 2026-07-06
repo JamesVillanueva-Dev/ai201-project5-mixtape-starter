@@ -1,3 +1,7 @@
+# AI Usage
+
+I used AI assistance while navigating the codebase and debugging. The AI helped summarize the roles of the main files, trace route-to-service data flow, and explain suspicious logic such as Python list slicing, `datetime.weekday()`, and the feed recency threshold. I verified the suggestions by reading the actual source files, checking the seed data comments, and running the relevant tests. The final fixes were based on the code behavior in this repo, not only on AI guesses.
+
 # Mixtape Codebase Map
 
 ## Main Files
@@ -199,3 +203,119 @@ Patterns I noticed:
 - Many features start at a route, call one service function, and then rely on SQLAlchemy relationships to connect related records.
 - The known bugs in the project are concentrated in the service layer, which matches the README's guidance.
 
+# Root Cause Analysis
+
+## Issue #1: My listening streak keeps resetting
+
+### How I reproduced it
+
+I reproduced this with the streak test case for a Saturday-to-Sunday listening streak:
+
+```bash
+pytest tests/test_streaks.py::test_streak_increments_on_sunday
+```
+
+The expected behavior is that listening on Saturday and then again on Sunday should increment the streak from 1 to 2 because those are consecutive calendar days. Before the fix, the test failed because the streak reset to 1 on Sunday.
+
+### How I found the root cause
+
+I traced the listening flow from `routes/songs.py` to `services/streak_service.py`. `POST /songs/<song_id>/listen` calls `record_listening_event()`, which creates a `ListeningEvent` and then calls `update_listening_streak()`. The suspicious logic was in `update_listening_streak()`, where it calculates `days_since_last` and decides whether to increment or reset the streak.
+
+### The root cause
+
+The consecutive-day branch had an extra Sunday check:
+
+```python
+elif days_since_last == 1 and today.weekday() != 6:
+```
+
+In Python, `today.weekday()` returns `6` for Sunday. That meant a user who listened yesterday and then listened again on Sunday did not enter the increment branch, even though the listens were on consecutive days. The code then fell into the `else` branch and reset the streak to 1.
+
+### My fix and side-effect check
+
+I changed the condition to only check whether the user listened exactly one day ago:
+
+```python
+elif days_since_last == 1:
+```
+
+This matches the documented streak rule: consecutive calendar days increment the streak, regardless of which weekday today is. I checked the streak tests to make sure same-day listens still do not double count, skipped days still reset, and normal consecutive days still increment.
+
+## Issue #2: Friends Listening Now shows people from yesterday
+
+### How I reproduced it
+
+I seeded the database and used the API manually:
+
+```bash
+python seed_data.py
+flask --app app:create_app run
+```
+
+Then I looked up the seeded user IDs and opened the listening-now endpoint for Darius:
+
+```text
+GET /feed/<darius_id>/listening-now
+```
+
+The response could include friends whose `listened_at` timestamp was many hours old. That is too old for a feature named "Listening Now."
+
+### How I found the root cause
+
+I traced the endpoint from `routes/feed.py` to `services/feed_service.py`. The route `GET /feed/<user_id>/listening-now` calls `get_friends_listening_now()`. That function filters `ListeningEvent` rows using the module-level `RECENT_THRESHOLD`. I also checked `seed_data.py`, which says recent events within the past 30 minutes should appear in "listening now" and older events should not.
+
+### The root cause
+
+`services/feed_service.py` defined the recency window as 24 hours:
+
+```python
+RECENT_THRESHOLD = timedelta(hours=24)
+```
+
+Because the cutoff was one full day, the "Listening Now" feed treated old activity as current activity. That allowed people who listened hours ago or yesterday to appear in the live listening feed.
+
+### My fix and side-effect check
+
+I changed the threshold to 30 minutes:
+
+```python
+RECENT_THRESHOLD = timedelta(minutes=30)
+```
+
+This matches the seed data comments and keeps "Listening Now" focused on recent listening events. I added `tests/test_feed.py::test_listening_now_excludes_events_older_than_30_minutes` as a regression test, and I checked that this change only affects `get_friends_listening_now()` and does not change `get_activity_feed()`, which is intentionally allowed to show older friend activity.
+
+## Issue #5: The last song in a playlist never shows up
+
+### How I reproduced it
+
+I reproduced this with the playlist tests:
+
+```bash
+pytest tests/test_playlists.py
+```
+
+The failing tests showed that a playlist created with 5 tracks only returned 4 tracks, and the returned titles stopped at `Track 4` instead of including `Track 5`.
+
+### How I found the root cause
+
+I traced the playlist endpoint from `routes/playlists.py` to `services/playlist_service.py`. `GET /playlists/<playlist_id>/songs` calls `get_playlist_songs()`. The database query returned songs ordered by playlist position, so the query itself looked correct. The problem was in the return statement after the query.
+
+### The root cause
+
+The service returned this:
+
+```python
+return [song.to_dict() for song in songs[:-1]]
+```
+
+In Python, `songs[:-1]` returns every item except the final item. That meant the service always dropped the last song from every non-empty playlist.
+
+### My fix and side-effect check
+
+I changed the return statement to include the full list:
+
+```python
+return [song.to_dict() for song in songs]
+```
+
+This preserves the query order while no longer removing the final song. I checked the playlist tests to confirm the full count is returned, the songs remain in position order, and an empty playlist still returns an empty list.
